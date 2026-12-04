@@ -246,12 +246,18 @@ end
 local function CheckAndTake()
     if not magplantEmpty then return false end
 
+    retrieving = true
+
     if spliceMode then
         HandleEmptySplice()
-        return false
+    else
+        HandleEmpty()
     end
 
-    HandleEmpty()
+    Sleep(500)
+    magplantEmpty = false
+    retrieving = false
+
     return true
 end
 
@@ -283,7 +289,8 @@ local function Sweep(step, fn)
     for y = cfg.sizeY - 1, 0, -1 do
         for x = 0, cfg.sizeX - 1, step do
             if not PlantAlive() then return end
-            if CheckAndTake() then return end
+            CheckAndTake()
+            if not PlantAlive() then return end
             if fn(x, y) then return end
         end
     end
@@ -298,7 +305,7 @@ end
 local function FillEmptySpace()
     Sweep(1, function(x, y)
         while PlantAlive() and GetTile(x, y).fg == 0 do
-            if CheckAndTake() then return true end
+            CheckAndTake()
             Plant(x, y)
         end
     end)
@@ -313,7 +320,7 @@ end
 local function HTSisa()
     Sweep(1, function(x, y)
         while PlantAlive() and IsRipe(x, y) do
-            if CheckAndTake() then return true end
+            CheckAndTake()
             Harvest(x, y)
         end
     end)
@@ -328,27 +335,24 @@ local function PTHTLoop()
         if cfg.autoRet then Retrieve20kMagplants() end
         if not PthtAlive() then break end
 
-        if magplantEmpty then HandleEmpty() end
+        CheckAndTake()
 
         HT()
         HTSisa()
         Sleep(500)
         PT()
+        FillEmptySpace()
+        Sleep(500)
 
-        if not magplantEmpty and PthtAlive() then
-            FillEmptySpace()
+        if PthtAlive() then
+            local x, y = PlayerTile()
+            SendDialog("world_spray", "tilex|" .. x .. "|\ntiley|" .. y .. "|\nusingid|12600|")
             Sleep(500)
+            HT()
+            HTSisa()
 
             if PthtAlive() then
-                local x, y = PlayerTile()
-                SendDialog("world_spray", "tilex|" .. x .. "|\ntiley|" .. y .. "|\nusingid|12600|")
-                Sleep(500)
-                HT()
-                HTSisa()
-
-                if PthtAlive() and not magplantEmpty then
-                    pthtCount = pthtCount + 1
-                end
+                pthtCount = pthtCount + 1
             end
         end
     end
