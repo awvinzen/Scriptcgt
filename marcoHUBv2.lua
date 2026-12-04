@@ -185,26 +185,31 @@ local function DropSeedBackpack()
 end
 
 local function HandleEmpty()
-    if cfg.dropSeed and #remotes > 0 then
-        magIndex = magIndex + 1
-
-        if magIndex <= #remotes then
-            Sleep(800)
-            TakeRemote(remotes[magIndex])
-            magplantEmpty = false
-        else
-            DropSeedBackpack()
-            if not PthtAlive() then return end
-
-            TakeAllMagplantRemote()
-            if not PthtAlive() then return end
-
-            magIndex = 1
-            if remotes[1] then TakeRemote(remotes[1]) end
-        end
-    else
-        TakeAllMagplantRemote()
+    if #remotes == 0 then
+        remotes = FindRemoteMagplants()
+        magIndex = 0
     end
+
+    if #remotes == 0 then return end
+
+    magIndex = magIndex + 1
+
+    if magIndex <= #remotes then
+        Sleep(800)
+        TakeRemote(remotes[magIndex])
+        return
+    end
+
+    if cfg.dropSeed then
+        DropSeedBackpack()
+        if not PthtAlive() then return end
+    end
+
+    TakeAllMagplantRemote()
+    if not PthtAlive() then return end
+
+    magIndex = 1
+    if remotes[1] then TakeRemote(remotes[1]) end
 end
 
 local function HandleEmptySplice()
