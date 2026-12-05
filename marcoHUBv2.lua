@@ -14,23 +14,32 @@ local cfg = {
     autoRet = false,
     dropSeed = false,
     dropAmount = 50000,
+    far = 8,
 }
 
-local spCfg = { id1 = 5640, id2 = 5640, seed = 20585, swap = false }
+local SP_ID = 5640
+local spCfg = { seed = 20585, swap = false, target = 1 }
 local magCfg = { mode = 0, removeAmount = 250, itemID = 20585, itemAmount = 250, autoMove = true }
 local floatingCfg = { itemID = 20584, takeAll = false }
 local exchangeCfg = { mode = 0, type = 1, removeAmount = 250, autoMove = true }
 local putPlatCfg = { delay = 1 }
+local providerCfg = { id = 872, delay = 1 }
 local dropCfg = { id = 20585, amount = 50000 }
-local find = { query = "", results = {}, searching = false, status = "" }
+local recCfg = { packet = true, raw = false, loop = false, custom = false, delay = 100 }
+local find = { query = "", results = {}, status = "" }
+
+local rec = { recording = false, entries = {}, lines = {}, last = 0, playIndex = 0 }
 
 local magModes = { "50k", "20k", "5k" }
 local magLoops = { 220, 100, 30 }
 local exchangeTypes = { "Egg to WL", "Chand to POG", "POG to Cloud & Rubber" }
 local exchangeTrades = { { 13 }, { 3 }, { 24, 25 } }
-local ITEM_MAX = 30000
+local FIND_MAX = 100
+local REC_SHOW = 200
 
-local scripts = { "AutoPTHT", "AutoSPTHT", "AutoRetriveMag", "TakeFloatingItem", "AutoExchange", "AutoPutPlat" }
+local scripts = { "AutoPTHT", "AutoSPTHT", "HTProvider", "AutoRetriveMag", "TakeFloatingItem", "AutoExchange", "AutoPutPlat" }
+local showPos = { AutoPTHT = true, AutoSPTHT = true, HTProvider = true, AutoPutPlat = true }
+local loopPos = {}
 local selected = nil
 local running = {}
 local open = true
@@ -51,14 +60,27 @@ end
 
 local PthtAlive = Alive("AutoPTHT")
 local SpthtAlive = Alive("AutoSPTHT")
+local ProviderAlive = Alive("HTProvider")
 local MagAlive = Alive("AutoRetriveMag")
 local FloatingAlive = Alive("TakeFloatingItem")
 local ExchangeAlive = Alive("AutoExchange")
 local PutPlatAlive = Alive("AutoPutPlat")
 local DropIDAlive = Alive("DropByID")
+local PlayAlive = Alive("PlayRecord")
 
 local function PlantAlive()
     return running["AutoPTHT"] == true or running["AutoSPTHT"] == true
+end
+
+local function AnyScriptRunning()
+    for _, name in ipairs(scripts) do
+        if running[name] then return true end
+    end
+    return running["DropByID"] == true
+end
+
+local function SetLoopPos(name, x, y)
+    loopPos[name] = { x = x, y = y }
 end
 
 local function UpdateWorldSize()
@@ -73,6 +95,26 @@ UpdateWorldSize()
 local function PlayerTile()
     local p = GetLocal().pos
     return math.floor(p.x / 32), math.floor(p.y / 32)
+end
+
+local function DrawLoopPos(name)
+    local p = loopPos[name]
+
+    if running[name] and p then
+        ImGui.Text("Tile: X " .. p.x .. ", Y " .. p.y)
+    else
+        ImGui.TextDisabled("Tile: -")
+    end
+end
+
+local function WindowTitle()
+    local ok, x, y = pcall(PlayerTile)
+
+    if ok and x then
+        return "Marco HUB   [X: " .. x .. ", Y: " .. y .. "]###MarcoHUB"
+    end
+
+    return "Marco HUB   [X: -, Y: -]###MarcoHUB"
 end
 
 local function MoveRight()
@@ -281,8 +323,15 @@ local function Act(x, y, value)
     Sleep(d)
 end
 
-local function Plant(x, y) Act(x, y, spliceMode and spCfg.id1 or cfg.id) end
+local function Plant(x, y)
+    Act(x, y, spliceMode and SP_ID or cfg.id)
+end
+
 local function Harvest(x, y) Act(x, y, 18) end
+
+local function FarStep()
+    return math.max(1, cfg.far)
+end
 
 local function IsRipe(x, y)
     local t = GetTile(x, y)
@@ -290,10 +339,13 @@ local function IsRipe(x, y)
     return t.fg == seed and t.extra.progress >= 1
 end
 
-local function Sweep(step, fn)
-    for y = cfg.sizeY - 1, 0, -1 do
+local function Sweep(step, fn, minY)
+    local name = spliceMode and "AutoSPTHT" or "AutoPTHT"
+
+    for y = cfg.sizeY - 1, minY or 0, -1 do
         for x = 0, cfg.sizeX - 1, step do
             if not PlantAlive() then return end
+            SetLoopPos(name, x, y)
             CheckAndTake()
             if not PlantAlive() then return end
             if fn(x, y) then return end
@@ -302,7 +354,7 @@ local function Sweep(step, fn)
 end
 
 local function PT()
-    Sweep(6, function(x, y)
+    Sweep(FarStep(), function(x, y)
         if GetTile(x, y).fg == 0 then Plant(x, y) end
     end)
 end
@@ -375,24 +427,54 @@ local function NeedSplice(t)
     return t.extra.progress ~= 1
 end
 
-local function SplicePass()
+local function UseMagplant(i)
+    retrieving = true
+    activeMag = i
+    Sleep(800)
+    if spMags[i] then TakeRemote(spMags[i]) end
+    Sleep(500)
+    magplantEmpty = false
+    retrieving = false
+end
+
+local function PlantFirstSeed()
+    local step = FarStep()
+
+    for y = cfg.sizeY - 1, 0, -1 do
+        for x = 0, cfg.sizeX - 1, step do
+            if not SpthtAlive() then return 0 end
+            SetLoopPos("AutoSPTHT", x, y)
+            if magplantEmpty then return y end
+            if GetTile(x, y).fg == 0 then Plant(x, y) end
+        end
+    end
+
+    for y = cfg.sizeY - 1, 0, -1 do
+        for x = 0, cfg.sizeX - 1 do
+            while SpthtAlive() and GetTile(x, y).fg == 0 do
+                SetLoopPos("AutoSPTHT", x, y)
+                if magplantEmpty then return y end
+                Plant(x, y)
+            end
+
+            if not SpthtAlive() then return 0 end
+        end
+    end
+
+    return 0
+end
+
+local function SplicePass(lastY)
     Sweep(1, function(x, y)
         local tries = 0
 
         while SpthtAlive() and tries < 3 do
             if not NeedSplice(GetTile(x, y)) then break end
             CheckAndTake()
-            Act(x, y, spCfg.id2)
+            Plant(x, y)
             tries = tries + 1
         end
-    end)
-end
-
-local function UseMagplant(i)
-    activeMag = i
-    Sleep(800)
-    if spMags[i] then TakeRemote(spMags[i]) end
-    magplantEmpty = false
+    end, lastY)
 end
 
 local function SPTHTLoop()
@@ -408,7 +490,7 @@ local function SPTHTLoop()
 
     if spCfg.swap then spMags[1], spMags[2] = spMags[2], spMags[1] end
 
-    while SpthtAlive() do
+    while SpthtAlive() and pthtCount < spCfg.target do
         activeMag = 0
         HT()
         HTSisa()
@@ -416,12 +498,11 @@ local function SPTHTLoop()
         if not SpthtAlive() then break end
 
         UseMagplant(1)
-        PT()
-        FillEmptySpace()
+        local lastY = PlantFirstSeed()
         if not SpthtAlive() then break end
 
         UseMagplant(2)
-        SplicePass()
+        SplicePass(lastY)
         if not SpthtAlive() then break end
 
         activeMag = 0
@@ -436,9 +517,53 @@ local function SPTHTLoop()
         if SpthtAlive() then pthtCount = pthtCount + 1 end
     end
 
+    if SpthtAlive() then
+        Log("SPTHT finished: " .. pthtCount .. "/" .. spCfg.target)
+    end
+
     running["AutoSPTHT"] = false
     HookOff()
     if not PthtAlive() then spliceMode = false end
+end
+
+-- HT PROVIDER
+
+local function HTProviderLoop()
+    local world = GetWorld()
+
+    if not world then
+        Log("World not found.")
+        running["HTProvider"] = false
+        return
+    end
+
+    local d = providerCfg.delay
+
+    for y = world.height - 1, 0, -1 do
+        if not ProviderAlive() then break end
+
+        for x = 1, world.width - 1, 6 do
+            if not ProviderAlive() then break end
+
+            SetLoopPos("HTProvider", x, y)
+
+            local t = GetTile(x, y)
+
+            if t.fg == providerCfg.id and t.extra.progress >= 1 then
+                Path(x, y, 32)
+                Sleep(d)
+
+                SendPacketRaw(false, { state = 32, x = x * 32 - 32, y = y * 32 })
+                Sleep(d)
+
+                SendPacketRaw(false, { type = 3, value = 18, px = x, py = y, x = x * 32, y = y * 32 })
+                Sleep(d)
+            end
+        end
+    end
+
+    Log(ProviderAlive() and "HTProvider Done" or "HTProvider stopped.")
+    running["HTProvider"] = false
 end
 
 -- AUTO RETRIEVE MAGPLANT
@@ -552,6 +677,8 @@ local function AutoPutPlatLoop()
         for x = 0, world.width - 1 do
             if not PutPlatAlive() then break end
 
+            SetLoopPos("AutoPutPlat", x, y)
+
             local tile = GetTile(x, y)
 
             if tile and tile.fg == 0 then
@@ -587,48 +714,155 @@ local function DropByIDLoop()
     running["DropByID"] = false
 end
 
--- FIND ITEM ID
+-- RECORD
 
-local function ItemInfo(id)
-    local ok, r = pcall(GetItemInfoByID, id)
-    if ok and type(r) == "table" then return r end
+local REC_HOOK_PACKET = "RecSendPacket"
+local REC_HOOK_RAW = "RecSendPacketRaw"
+local recHooks = {}
+
+local function Now()
+    return GetTick()
 end
 
-local function SearchItems(q)
-    find.searching = true
-    find.results = {}
-    find.status = ""
+local function RecCanCapture()
+    return rec.recording and not PlayAlive() and not AnyScriptRunning()
+end
 
-    if type(GetItemInfoByID) ~= "function" then
-        find.status = "GetItemInfoByID is not available."
-        find.searching = false
+local function RecPush(entry, line)
+    local t = Now()
+    entry.dt = (rec.last > 0) and math.max(0, math.floor(t - rec.last)) or 0
+    rec.last = t
+
+    rec.entries[#rec.entries + 1] = entry
+    rec.lines[#rec.lines + 1] = "[" .. #rec.entries .. "] +" .. entry.dt .. "ms  " .. line
+end
+
+local function OnRecPacket(pType, pkt)
+    if RecCanCapture() and recCfg.packet then
+        local text = tostring(pkt)
+        RecPush({ kind = "packet", ptype = pType, data = text },
+            "SendPacket(" .. tostring(pType) .. "): " .. text:gsub("\n", " | "))
+    end
+    return false
+end
+
+local function OnRecRaw(pkt)
+    if RecCanCapture() and recCfg.raw and type(pkt) == "table" then
+        local copy = {}
+        for k, v in pairs(pkt) do
+            local tv = type(v)
+            if tv == "number" or tv == "string" or tv == "boolean" then copy[k] = v end
+        end
+
+        RecPush({ kind = "raw", pkt = copy },
+            "Raw: type " .. tostring(copy.type) ..
+            " state " .. tostring(copy.state) ..
+            " value " .. tostring(copy.value) ..
+            " tile " .. tostring(copy.px) .. "," .. tostring(copy.py) ..
+            " pos " .. tostring(copy.x) .. "," .. tostring(copy.y))
+    end
+    return false
+end
+
+local function RecHooksOff()
+    if recHooks.packet then RemoveHook(REC_HOOK_PACKET) end
+    if recHooks.raw then RemoveHook(REC_HOOK_RAW) end
+    recHooks.packet, recHooks.raw = false, false
+end
+
+local function StartRecord()
+    if rec.recording or PlayAlive() then return end
+
+    if not recCfg.packet and not recCfg.raw then
+        Log("Select SendPacket and/or SendPacketRaw first.")
         return
     end
 
-    local n = tonumber(q)
+    rec.entries, rec.lines, rec.last = {}, {}, 0
 
-    if n then
-        local info = ItemInfo(n)
-        if info and info.name then
-            find.results[1] = { id = n, name = info.name }
-        end
-    else
-        local lq = q:lower()
+    if recCfg.packet then
+        AddHook("OnSendPacket", REC_HOOK_PACKET, OnRecPacket)
+        recHooks.packet = true
+    end
 
-        for id = 0, ITEM_MAX do
-            local info = ItemInfo(id)
+    if recCfg.raw then
+        AddHook("OnSendPacketRaw", REC_HOOK_RAW, OnRecRaw)
+        recHooks.raw = true
+    end
 
-            if info and info.name and info.name:lower():find(lq, 1, true) then
-                find.results[#find.results + 1] = { id = id, name = info.name }
-                if #find.results >= 50 then break end
+    rec.recording = true
+    Log("Start record")
+end
+
+local function StopRecord()
+    if not rec.recording then return end
+
+    RecHooksOff()
+    rec.recording = false
+    Log("Stop record: " .. #rec.entries .. " packets")
+end
+
+local function PlayRecordLoop()
+    repeat
+        for i, e in ipairs(rec.entries) do
+            if not PlayAlive() then break end
+
+            rec.playIndex = i
+
+            local d = recCfg.custom and recCfg.delay or e.dt
+            if d > 0 then Sleep(d) end
+            if not PlayAlive() then break end
+
+            if e.kind == "packet" then
+                SendPacket(e.ptype, e.data)
+            else
+                local copy = {}
+                for k, v in pairs(e.pkt) do copy[k] = v end
+                SendPacketRaw(false, copy)
             end
+        end
+    until not PlayAlive() or not recCfg.loop
 
-            if id % 500 == 0 then Sleep(1) end
+    rec.playIndex = 0
+    running["PlayRecord"] = false
+    Log("Play record finished")
+end
+
+-- FIND ITEM ID
+
+local function SearchItems(q)
+    find.results = {}
+    find.status = ""
+
+    if type(GetItemsByPartialName) ~= "function" then
+        find.status = "GetItemsByPartialName is not available."
+        return
+    end
+
+    local ok, res = pcall(GetItemsByPartialName, q)
+
+    if not ok or type(res) ~= "table" then
+        find.status = "Search failed."
+        return
+    end
+
+    for _, v in pairs(res) do
+        local info = v
+
+        if type(v) == "number" and type(GetItemInfo) == "function" then
+            local ok2, r = pcall(GetItemInfo, v)
+            info = ok2 and r or nil
+        end
+
+        if type(info) == "table" and info.name and info.id then
+            find.results[#find.results + 1] = { id = info.id, name = info.name }
+            if #find.results >= FIND_MAX then break end
         end
     end
 
+    table.sort(find.results, function(a, b) return a.id < b.id end)
+
     find.status = (#find.results == 0) and "No items found." or (#find.results .. " found. Tap to copy ID.")
-    find.searching = false
 end
 
 -- UI HELPERS
@@ -670,6 +904,7 @@ local function DrawPTHTInputs()
     InputInt("Block ID", cfg, "id")
     InputInt("Seed ID", cfg, "seed")
     InputInt("Delay (ms)", cfg, "delay", 0)
+    InputInt("Far", cfg, "far", 1)
 
     Checkbox("Auto retrieve 20k magplant", cfg, "autoRet")
     Checkbox("Auto drop seed backpack", cfg, "dropSeed")
@@ -691,16 +926,17 @@ local function DrawSPTHTInputs()
     HowToUse(
         "1. You must use Nova Magplants.",
         "2. The world must have exactly 2 magplants with background 14.",
-        "3. The first magplant is planted first, the second one is planted to splice."
+        "3. The first magplant is planted until it is empty, then the second one is planted on the same rows to splice.",
+        "4. The script stops by itself after the SPTHT amount is reached."
     )
 
-    ImGui.Text("SPTHT count: " .. pthtCount)
+    ImGui.Text("SPTHT count: " .. pthtCount .. " / " .. spCfg.target)
     ImGui.Spacing()
 
-    InputInt("First plant ID", spCfg, "id1")
-    InputInt("Second plant ID", spCfg, "id2")
+    InputInt("SPTHT amount", spCfg, "target", 1)
     InputInt("Result seed ID", spCfg, "seed")
     InputInt("Delay (ms)", cfg, "delay", 0)
+    InputInt("Far", cfg, "far", 1)
 
     Checkbox("Swap magplant order", spCfg, "swap")
 
@@ -711,6 +947,13 @@ local function DrawSPTHTInputs()
     InputInt("Size X", cfg, "sizeX", 1)
     InputInt("Size Y", cfg, "sizeY", 1)
     ImGui.EndDisabled()
+end
+
+local function DrawProviderInputs()
+    HowToUse("1. Harvests all ripe providers in the world, then stops by itself.")
+
+    InputInt("Provider ID", providerCfg, "id", 0)
+    InputInt("Delay (ms)", providerCfg, "delay", 0)
 end
 
 local function DrawMagInputs()
@@ -758,6 +1001,7 @@ end
 local panels = {
     AutoPTHT = DrawPTHTInputs,
     AutoSPTHT = DrawSPTHTInputs,
+    HTProvider = DrawProviderInputs,
     AutoRetriveMag = DrawMagInputs,
     TakeFloatingItem = DrawFloatingInputs,
     AutoExchange = DrawExchangeInputs,
@@ -788,6 +1032,10 @@ local starters = {
         RunThread(SPTHTLoop)
     end,
 
+    HTProvider = function()
+        RunThread(HTProviderLoop)
+    end,
+
     AutoRetriveMag = function()
         RunThread(RetriveMagLoop)
     end,
@@ -808,6 +1056,10 @@ local starters = {
     DropByID = function()
         RunThread(DropByIDLoop)
     end,
+
+    PlayRecord = function()
+        RunThread(PlayRecordLoop)
+    end,
 }
 
 local function StartScript(name)
@@ -819,12 +1071,14 @@ local function StartScript(name)
     end
 
     running[name] = true
+    loopPos[name] = nil
     Log("Start: " .. name)
     starters[name]()
 end
 
 local function StopScript(name)
     running[name] = false
+    loopPos[name] = nil
     Log("Stop: " .. name)
 
     if name == "AutoPTHT" or name == "AutoSPTHT" then
@@ -854,6 +1108,9 @@ local function DrawMainScript()
             ImGui.Text(selected)
             ImGui.Separator()
             ImGui.Text("Status: " .. (isRunning and "Running" or "Stopped"))
+
+            if showPos[selected] then DrawLoopPos(selected) end
+
             ImGui.Spacing()
 
             panels[selected]()
@@ -891,23 +1148,94 @@ local function DrawMisc()
     end
 end
 
+local function DrawRecord()
+    local playing = PlayAlive()
+
+    HowToUse(
+        "1. Tick SendPacket and/or SendPacketRaw, then press Start Record.",
+        "2. Do your actions in game, then press Stop Record.",
+        "3. Press Play Record to replay. Use Custom delay to override the recorded delays.",
+        "4. Packets sent by Marco HUB scripts are not recorded."
+    )
+
+    ImGui.BeginDisabled(rec.recording or playing)
+    Checkbox("Record SendPacket", recCfg, "packet")
+    Checkbox("Record SendPacketRaw", recCfg, "raw")
+    ImGui.EndDisabled()
+
+    Checkbox("Loop playback", recCfg, "loop")
+    Checkbox("Custom delay", recCfg, "custom")
+
+    ImGui.BeginDisabled(not recCfg.custom)
+    InputInt("Delay (ms)", recCfg, "delay", 0)
+    ImGui.EndDisabled()
+
+    if not recCfg.custom then
+        ImGui.TextDisabled("Using recorded delays")
+    end
+
+    local status = "Idle"
+    if rec.recording then status = "Recording..." end
+    if playing then status = "Playing " .. rec.playIndex .. "/" .. #rec.entries end
+
+    ImGui.Text("Status: " .. status)
+    ImGui.Text("Recorded: " .. #rec.entries .. " packets")
+    ImGui.Spacing()
+
+    ImGui.BeginDisabled(rec.recording or playing)
+    if ImGui.Button("Start Record", ImVec2(-1, 50)) then StartRecord() end
+    ImGui.EndDisabled()
+
+    ImGui.BeginDisabled(not rec.recording)
+    if ImGui.Button("Stop Record", ImVec2(-1, 50)) then StopRecord() end
+    ImGui.EndDisabled()
+
+    ImGui.BeginDisabled(rec.recording or playing or #rec.entries == 0)
+    if ImGui.Button("Play Record", ImVec2(-1, 50)) then StartScript("PlayRecord") end
+    ImGui.EndDisabled()
+
+    ImGui.BeginDisabled(not playing)
+    if ImGui.Button("Stop Play", ImVec2(-1, 50)) then StopScript("PlayRecord") end
+    ImGui.EndDisabled()
+
+    ImGui.BeginDisabled(rec.recording or playing or #rec.entries == 0)
+    if ImGui.Button("Clear Record", ImVec2(-1, 40)) then
+        rec.entries, rec.lines, rec.last = {}, {}, 0
+    end
+    ImGui.EndDisabled()
+
+    ImGui.SeparatorText("Recorded activity")
+
+    if ImGui.BeginChild("reclist", ImVec2(0, 0), ImGui.ChildFlags.Borders) then
+        local first = math.max(1, #rec.lines - REC_SHOW + 1)
+
+        if first > 1 then
+            ImGui.TextDisabled("Showing last " .. REC_SHOW .. " of " .. #rec.lines)
+        end
+
+        for i = first, #rec.lines do
+            ImGui.TextWrapped(rec.lines[i])
+        end
+
+        if rec.recording then ImGui.SetScrollHereY(1.0) end
+    end
+    ImGui.EndChild()
+end
+
 local function DrawFindItem()
     ImGui.SeparatorText("Find Item ID")
 
     ImGui.SetNextItemWidth(250)
-    local _, text = ImGui.InputText("Name or ID", find.query)
+    local _, text = ImGui.InputText("Item name", find.query)
     find.query = text
 
-    ImGui.BeginDisabled(find.searching or find.query == "")
+    ImGui.BeginDisabled(find.query == "")
     if ImGui.Button("Search", ImVec2(250, 50)) then
-        local q = find.query
-        RunThread(function() SearchItems(q) end)
+        SearchItems(find.query)
     end
     ImGui.EndDisabled()
 
-    if find.searching then
-        ImGui.TextDisabled("Searching...")
-    elseif find.status ~= "" then
+    if find.status ~= "" then
         ImGui.TextWrapped(find.status)
     end
 
@@ -932,7 +1260,7 @@ local function Render()
     ImGui.SetNextWindowSize(ImVec2(680, 520), ImGui.Cond.FirstUseEver)
 
     local visible
-    visible, open = ImGui.Begin("Script Manager", open)
+    visible, open = ImGui.Begin(WindowTitle(), open)
 
     if visible then
         if ImGui.BeginTabBar("tabs") then
@@ -943,6 +1271,11 @@ local function Render()
 
             if ImGui.BeginTabItem("Misc") then
                 DrawMisc()
+                ImGui.EndTabItem()
+            end
+
+            if ImGui.BeginTabItem("Record") then
+                DrawRecord()
                 ImGui.EndTabItem()
             end
 
